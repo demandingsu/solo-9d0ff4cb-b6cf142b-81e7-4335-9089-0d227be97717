@@ -1,15 +1,15 @@
-"""Flask application: roster / photo / box editing, solving and downloads."""
+"""Flask application: roster members, photo / box editing, solving and downloads."""
 from __future__ import annotations
 
 import io
 
-from flask import (Flask, abort, jsonify, render_template, request, send_file,
-                   url_for)
+from flask import (Flask, abort, jsonify, render_template, request, send_file)
 from PIL import Image
 
 from . import imaging
-from .solver import MAX_CROPS_PER_IMAGE, MAX_IMAGES, summarize, valid_rect
-from .storage import Store
+from .solver import (MAX_CROPS_PER_IMAGE, MAX_IMAGES, make_member, summarize,
+                     valid_rect)
+from .storage import Store, member_label, new_id
 
 
 def create_app(store: Store | None = None) -> Flask:
@@ -58,6 +58,31 @@ def create_app(store: Store | None = None) -> Flask:
             raise ApiError("矩形越界或面积为 0，请按原图像素重新填写")
         return rect
 
+    def _find_face(state: dict, face_id: str) -> tuple[dict | None, dict | None]:
+        for image in state["images"]:
+            found = next((f for f in image["faces"] if f["id"] == face_id), None)
+            if found:
+                return image, found
+        return None, None
+
+    def _resolve_member_id(state: dict, data: dict, name: str) -> str | None:
+        """Resolve the target member for a face write.
+
+        Explicit ``member_id`` wins; otherwise an unambiguously matching
+        roster name is used.  An ambiguous same-name match becomes a pending
+        box (``None``) so the editor must pick the exact member.
+        """
+        member_id = data.get("member_id")
+        if member_id is not None:
+            member_id = str(member_id)
+            if store.find_member(state, member_id) is None:
+                raise ApiError("所选名单成员不存在，请重新选择")
+            return member_id
+        matches = [m for m in state["roster"] if m["name"] == name]
+        if len(matches) == 1:
+            return matches[0]["id"]
+        return None  # zero matches -> extra face; several matches -> pending
+
     # ------------------------------------------------------------------ #
     # pages
     # ------------------------------------------------------------------ #
@@ -70,28 +95,126 @@ def create_app(store: Store | None = None) -> Flask:
         return _json_state()
 
     # ------------------------------------------------------------------ #
-    # roster
+    # roster members
     # ------------------------------------------------------------------ #
     @app.post("/api/roster")
     def set_roster():
+        """Replace the whole member list.
+
+        Accepts either the member-based payload
+        (``{"members": [{"id", "name", "group", ...}]}``) or the legacy
+        string-array payload (``{"roster": ["Alice", ...]}``).  Face boxes
+        whose member disappears become pending (if the name is still on the
+        roster) or extra faces.
+        """
         _require_token(request)
         data = request.get_json(force=True)
-        names = data.get("roster")
-        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
-            raise ApiError("roster 必须是字符串数组")
+        raw_members = data.get("members")
+        raw_names = data.get("roster")
+
+        records: list[dict] = []
+        if raw_members is not None:
+            if not isinstance(raw_members, list):
+                raise ApiError("members 必须是数组")
+            for item in raw_members:
+                if not isinstance(item, dict):
+                    raise ApiError("members 数组的每项必须是对象")
+                name = str(item.get("name", "")).strip()
+                if not name:
+                    raise ApiError("姓名不能为空")
+                raw_id = str(item.get("id") or "").strip()
+                records.append({
+                    "id": raw_id,  # filled in below (reuse or fresh)
+                    "name": name,
+                    "group": str(item.get("group", "")).strip(),
+                })
+        elif isinstance(raw_names, list):
+            if not all(isinstance(n, str) for n in raw_names):
+                raise ApiError("roster 必须是字符串数组")
+            for raw in raw_names:
+                name = raw.strip()
+                if name:
+                    records.append({"id": "", "name": name, "group": ""})
+        else:
+            raise ApiError("请求体需要 members（或 roster）字段")
+
+        # Uniqueness: same name allowed only when the groups differ.
+        seen: set[tuple[str, str]] = set()
+        for rec in records:
+            key = (rec["name"], rec["group"])
+            if key in seen:
+                label = member_label(rec)
+                raise ApiError(f"名单中存在重复成员：{label}（同姓名必须用不同组别区分）")
+            seen.add(key)
+
         with store.lock:
             state = store.load_state()
-            # trim, drop empties, keep first occurrence of each name
-            seen: set[str] = set()
-            cleaned: list[str] = []
-            for raw in names:
-                name = raw.strip()
-                if name and name not in seen:
-                    seen.add(name)
-                    cleaned.append(name)
-            state["roster"] = cleaned
+            # Reuse existing member ids for unchanged (name, group) pairs so
+            # bulk saves do not break already-confirmed face assignments.
+            existing = {(m["name"], m["group"]): m["id"] for m in state["roster"]}
+            claimed: set[str] = set()
+            for rec in records:
+                if rec["id"] and rec["id"] not in claimed:
+                    pass  # client-provided id wins
+                else:
+                    key = (rec["name"], rec["group"])
+                    if key in existing and existing[key] not in claimed:
+                        rec["id"] = existing[key]
+                    else:
+                        rec["id"] = new_id("mem")
+                claimed.add(rec["id"])
+            known_ids = {rec["id"] for rec in records}
+            for image in state["images"]:
+                for face in image["faces"]:
+                    mid = face.get("member_id")
+                    if mid is not None and mid not in known_ids:
+                        face["member_id"] = None  # member removed -> pending/extra
+            state["roster"] = records
             store.save_state(state)
         return _json_state("名单已保存")
+
+    @app.post("/api/members/split")
+    def split_member():
+        """Split one same-name member into two members with distinct groups.
+
+        Every face box previously linked to the member becomes pending
+        (``member_id = null``), so the editor assigns each box individually.
+        """
+        _require_token(request)
+        data = request.get_json(force=True)
+        member_id = str(data.get("member_id", "")).strip()
+        group_a = str(data.get("group_a", "")).strip()
+        group_b = str(data.get("group_b", "")).strip()
+        if not group_a or not group_b:
+            raise ApiError("请为两位成员分别填写组别")
+        if group_a == group_b:
+            raise ApiError("两位成员的组别必须不同")
+
+        with store.lock:
+            state = store.load_state()
+            original = store.find_member(state, member_id)
+            if original is None:
+                raise ApiError("要拆分的成员不存在", 404)
+            name = original["name"]
+            existing_groups = {m["group"] for m in state["roster"]
+                               if m["name"] == name and m["id"] != member_id}
+            if group_a in existing_groups or group_b in existing_groups:
+                raise ApiError("该姓名下已有成员使用了相同组别，请换一个组别")
+
+            member_a = make_member(name, group_a)
+            member_b = make_member(name, group_b)
+            roster = state["roster"]
+            idx = next(i for i, m in enumerate(roster) if m["id"] == member_id)
+            roster[idx:idx + 1] = [member_a, member_b]
+
+            affected = 0
+            for image in state["images"]:
+                for face in image["faces"]:
+                    if face.get("member_id") == member_id:
+                        face["member_id"] = None
+                        affected += 1
+            store.save_state(state)
+        return _json_state(f"已拆分为两位成员，{affected} 个同名框待确认归属")
 
     # ------------------------------------------------------------------ #
     # images
@@ -159,7 +282,14 @@ def create_app(store: Store | None = None) -> Flask:
             if image is None:
                 raise ApiError("图片不存在", 404)
             rect = _rect_payload(data, image)
-            image["faces"].append({"id": store.new_id("face"), "name": name, **rect})
+            member_id = _resolve_member_id(state, data, name)
+            if member_id is not None:
+                # keep the stored label coherent with the chosen member
+                name = store.find_member(state, member_id)["name"]
+            image["faces"].append({
+                "id": store.new_id("face"), "name": name,
+                "member_id": member_id, **rect,
+            })
             store.save_state(state)
         return _json_state("人脸框已添加")
 
@@ -169,12 +299,7 @@ def create_app(store: Store | None = None) -> Flask:
         data = request.get_json(force=True)
         with store.lock:
             state = store.load_state()
-            found = None
-            for image in state["images"]:
-                found = next((f for f in image["faces"] if f["id"] == face_id), None)
-                if found:
-                    target_image = image
-                    break
+            target_image, found = _find_face(state, face_id)
             if found is None:
                 raise ApiError("人脸框不存在", 404)
             if "name" in data:
@@ -184,8 +309,36 @@ def create_app(store: Store | None = None) -> Flask:
                 found["name"] = name
             rect = _rect_payload(data, target_image)
             found.update(rect)
+            # Re-resolve membership whenever the request carries identity data.
+            if "member_id" in data or "name" in data:
+                member_id = _resolve_member_id(state, data, found["name"])
+                found["member_id"] = member_id
+                if member_id is not None:
+                    found["name"] = store.find_member(state, member_id)["name"]
             store.save_state(state)
         return _json_state("人脸框已更新")
+
+    @app.post("/api/faces/<face_id>/assign")
+    def assign_face(face_id: str):
+        """Assign a (usually pending) face box to a concrete roster member."""
+        _require_token(request)
+        data = request.get_json(force=True)
+        member_id = data.get("member_id")
+        with store.lock:
+            state = store.load_state()
+            _, found = _find_face(state, face_id)
+            if found is None:
+                raise ApiError("人脸框不存在", 404)
+            if member_id in (None, ""):
+                found["member_id"] = None  # move back to pending/extra
+            else:
+                member = store.find_member(state, str(member_id))
+                if member is None:
+                    raise ApiError("所选名单成员不存在")
+                found["member_id"] = member["id"]
+                found["name"] = member["name"]
+            store.save_state(state)
+        return _json_state("人脸框归属已确认")
 
     @app.delete("/api/faces/<face_id>")
     def delete_face(face_id: str):

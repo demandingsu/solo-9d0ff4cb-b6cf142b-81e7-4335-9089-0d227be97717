@@ -31,7 +31,7 @@ def render_crop_png(image_path: str | Path, crop: dict) -> bytes:
 # --------------------------------------------------------------------------- #
 # zip packaging
 # --------------------------------------------------------------------------- #
-_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SAFE_RE = re.compile(r"[^\w.-]+", re.UNICODE)
 
 
 def safe_filename(name: str) -> str:
@@ -42,22 +42,25 @@ def safe_filename(name: str) -> str:
 def build_solution_zip(store, state: dict, solution: list[dict], token: str) -> Path:
     """Package one selected combination; returns the zip path.
 
-    The zip contains one PNG per chosen crop (named after the covered people)
-    plus ``manifest.txt`` mapping each file to its source photo and box.
+    The zip contains one PNG per chosen crop (named after the covered members,
+    including their groups) plus ``manifest.txt`` mapping each file to its
+    source photo and box.
     """
     images = {im["id"]: im for im in state["images"]}
     roster = state.get("roster") or []
+    order = {member["id"]: idx for idx, member in enumerate(roster)}
     out = store.zip_path(token)
 
     # Order entries by roster order so the archive reads like the name list.
     ordered = sorted(
         solution,
-        key=lambda entry: min(roster.index(n) for n in entry["names"] if n in roster),
+        key=lambda entry: min(order[mid] for mid in entry["member_ids"] if mid in order),
     )
 
     manifest: list[str] = ["# yearbook picker export",
                            f"# token: {token}",
-                           "# file | source image | faces | crop box (x,y,w,h in original pixels)",
+                           "# file | source image | members (name/group) | "
+                           "crop box (x,y,w,h in original pixels)",
                            ""]
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
         for index, entry in enumerate(ordered, start=1):
@@ -68,7 +71,8 @@ def build_solution_zip(store, state: dict, solution: list[dict], token: str) -> 
             fname = f"{index:02d}_{label}.png"
             zf.writestr(fname, png)
             manifest.append(
-                f"{fname} | {image['filename']} | {', '.join(entry['names'])} | "
+                f"{fname} | {image['filename']} | {', '.join(entry['names'])} "
+                f"[{', '.join(entry['member_ids'])}] | "
                 f"{crop['x']},{crop['y']},{crop['w']},{crop['h']}"
             )
         zf.writestr("manifest.txt", "\n".join(manifest) + "\n")
@@ -113,7 +117,14 @@ def _make_photo(path: Path, size: tuple[int, int],
 
 
 def sample_spec() -> dict:
-    """Declarative description of the synthetic sample (also used by tests)."""
+    """Declarative description of the synthetic sample (also used by tests).
+
+    The roster mistakenly keeps a single ``Bob`` although three Bob-labelled
+    faces exist across the photos (two of them side by side in group2).  The
+    intended demo flow is: split Bob into two members with different groups,
+    assign every pending Bob box, and watch the paused crops come back into
+    the exact-cover solve -- including one crop that contains both Bobs.
+    """
     return {
         "roster": ["Alice", "Bob", "Carol", "Dan", "Eve", "Frank"],
         "photos": [
@@ -121,26 +132,28 @@ def sample_spec() -> dict:
                 "filename": "group1.png", "size": [900, 500],
                 "faces": [
                     {"name": "Alice", "x": 50, "y": 90, "w": 140, "h": 170},
-                    {"name": "Bob", "x": 250, "y": 90, "w": 140, "h": 170},
-                    {"name": "Carol", "x": 450, "y": 90, "w": 140, "h": 170},
-                    {"name": "Gina", "x": 650, "y": 90, "w": 140, "h": 170},
+                    {"name": "Carol", "x": 250, "y": 90, "w": 140, "h": 170},
+                    {"name": "Gina", "x": 450, "y": 90, "w": 140, "h": 170},
+                    {"name": "Bob", "x": 650, "y": 90, "w": 140, "h": 170},
                 ],
                 "crops": [
-                    {"x": 30, "y": 60, "w": 590, "h": 220},   # Alice/Bob/Carol
+                    {"x": 30, "y": 60, "w": 390, "h": 220},   # Alice + Carol
                     {"x": 30, "y": 60, "w": 150, "h": 200},   # truncates Alice
-                    {"x": 630, "y": 60, "w": 180, "h": 220},  # Gina only (extra)
+                    {"x": 630, "y": 60, "w": 180, "h": 220},  # Bob only
                 ],
             },
             {
                 "filename": "group2.png", "size": [800, 480],
                 "faces": [
                     {"name": "Dan", "x": 80, "y": 100, "w": 150, "h": 180},
-                    {"name": "Eve", "x": 350, "y": 100, "w": 150, "h": 180},
+                    {"name": "Eve", "x": 250, "y": 100, "w": 150, "h": 180},
+                    {"name": "Bob", "x": 430, "y": 100, "w": 150, "h": 180},
+                    {"name": "Bob", "x": 600, "y": 100, "w": 150, "h": 180},
                 ],
                 "crops": [
-                    {"x": 60, "y": 80, "w": 460, "h": 220},   # Dan + Eve
-                    {"x": 60, "y": 80, "w": 200, "h": 220},   # Dan only
-                    {"x": 330, "y": 80, "w": 200, "h": 220},  # Eve only
+                    {"x": 60, "y": 80, "w": 700, "h": 220},   # all four (both Bobs)
+                    {"x": 60, "y": 80, "w": 340, "h": 220},   # Dan + Eve only
+                    {"x": 410, "y": 80, "w": 170, "h": 220},  # first Bob only
                 ],
             },
             {
@@ -161,22 +174,32 @@ def sample_spec() -> dict:
 
 def generate_sample(store) -> dict:
     """Create the synthetic photos and return a fully populated state dict."""
+    from .solver import make_member
     from .storage import Store  # local import: avoid cycle at import time
 
     spec = sample_spec()
-    state: dict = {"roster": list(spec["roster"]), "images": []}
+    members = [make_member(name) for name in spec["roster"]]
+    id_by_name: dict[str, str] = {}
+    for member in members:
+        id_by_name.setdefault(member["name"], member["id"])
+    state: dict = {"roster": members, "images": []}
     for photo in spec["photos"]:
         image_id = store.new_id("img")
         path = store.image_path(image_id)
         _make_photo(path, tuple(photo["size"]), photo["faces"])
         with Image.open(path) as im:
             width, height = im.size
+        faces = [{
+            "id": store.new_id("face"),
+            "member_id": id_by_name.get(f["name"]),  # non-roster faces stay extras
+            **f,
+        } for f in photo["faces"]]
         state["images"].append({
             "id": image_id,
             "filename": photo["filename"],
             "width": width,
             "height": height,
-            "faces": [{"id": store.new_id("face"), **f} for f in photo["faces"]],
+            "faces": faces,
             "crops": [{"id": store.new_id("crop"), **c} for c in photo["crops"]],
         })
     return state

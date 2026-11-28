@@ -9,7 +9,7 @@
 <body>
 <header>
   <h1>社团年册选片</h1>
-  <p class="sub">名单上每个人恰好露面一次 · 每图至多选用一个裁切框 · 截断人脸的框自动淘汰</p>
+  <p class="sub">名单上每位成员恰好露面一次 · 同名成员按组别区分 · 每图至多选用一个裁切框 · 截断人脸或碰到待确认框的候选自动停用</p>
   <div class="header-actions">
     <button id="btn-sample" type="button">载入合成样例</button>
     <button id="btn-reset" type="button" class="danger">清空全部素材</button>
@@ -18,13 +18,21 @@
 
 <main>
   <section class="card" id="roster-card">
-    <h2>1 · 名单</h2>
-    <p class="hint">每行一个姓名（自动去重、去空行）。</p>
-    <textarea id="roster-input" rows="6" placeholder="Alice&#10;Bob&#10;Carol"></textarea>
-    <div class="row">
-      <button id="btn-roster-save" type="button">保存名单</button>
-      <span id="roster-status" class="status"></span>
-    </div>
+    <h2>1 · 名单成员</h2>
+    <p class="hint">每位成员含姓名与组别；同名成员必须用不同组别区分。可在下方表格直接改名/改组，
+      或用文本框整批替换名单（每行「姓名」或「姓名,组别」）。同名行可一键拆成两位成员。</p>
+    <table id="member-table">
+      <thead><tr><th>姓名</th><th>组别</th><th>同名数</th><th>操作</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <details class="bulk-roster">
+      <summary class="hint">整批替换名单（高级）</summary>
+      <textarea id="roster-input" rows="5" placeholder="Alice&#10;Bob,甲组&#10;Bob,乙组"></textarea>
+      <div class="row">
+        <button id="btn-roster-save" type="button">整批保存名单</button>
+        <span id="roster-status" class="status"></span>
+      </div>
+    </details>
   </section>
 
   <section class="card" id="upload-card">
@@ -39,15 +47,16 @@
     <div class="toolbar">
       <label>模式：
         <select id="mode-select">
-          <option value="face">画人脸框（需填姓名）</option>
+          <option value="face">画人脸框（需选成员）</option>
           <option value="crop">画候选裁切框（每图至多 3 个）</option>
         </select>
       </label>
-      <label class="roster-pick">姓名：
-        <input id="face-name" list="roster-options" placeholder="输入或选择姓名">
-        <datalist id="roster-options"></datalist>
+      <label class="roster-pick">成员：
+        <select id="face-member">
+          <option value="">非名单成员（额外人脸）</option>
+        </select>
       </label>
-      <span class="hint">在图上拖拽即可画框；也可在右侧表格直接改坐标。</span>
+      <span class="hint">同名人脸必须先选清是哪位成员；未选定的同名人脸框会进入待确认。也可在右侧表格改坐标/归属。</span>
     </div>
     <div class="editor-body">
       <div class="canvas-wrap">
@@ -55,9 +64,9 @@
         <p id="canvas-empty" class="hint">请先上传或载入照片。</p>
       </div>
       <div class="side-tables">
-        <h3>人脸框</h3>
+        <h3>人脸框 <small id="pending-counter" class="badge pending"></small></h3>
         <table id="face-table">
-          <thead><tr><th>姓名</th><th>x</th><th>y</th><th>w</th><th>h</th><th></th></tr></thead>
+          <thead><tr><th>姓名 / 归属</th><th>x</th><th>y</th><th>w</th><th>h</th><th></th></tr></thead>
           <tbody></tbody>
         </table>
         <h3>候选裁切框 <small id="crop-counter"></small></h3>
@@ -79,6 +88,19 @@
     </div>
   </section>
 </main>
+
+<div id="split-modal" class="modal-mask hidden">
+  <div class="modal">
+    <h3>拆分同名成员 <span id="split-name"></span></h3>
+    <p class="hint">原姓名下所有人脸框将变为「待确认」，请在人脸框表逐框指定归属。</p>
+    <label>第一位组别：<input id="split-group-a" type="text" placeholder="例如：甲组"></label>
+    <label>第二位组别：<input id="split-group-b" type="text" placeholder="例如：乙组"></label>
+    <div class="row modal-actions">
+      <button id="split-confirm" type="button">确认拆分</button>
+      <button id="split-cancel" type="button" class="ghost">取消</button>
+    </div>
+  </div>
+</div>
 
 <div id="toast" class="toast hidden"></div>
 <script src="{{ url_for('static', filename='app.js') }}"></script>
